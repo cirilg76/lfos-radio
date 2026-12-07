@@ -40,6 +40,16 @@ La page est ensuite sur `http://<serveur>:8080`.
 - **Modèle Whisper** : variable d'environnement `LFOS_WHISPER_MODEL` (défaut `medium`), `LFOS_WHISPER_THREADS` (défaut 3).
 - **Port web** : `LFOS_WEB_PORT` (défaut 8080).
 
+## Alertes sur téléphone (ntfy)
+
+Le service de transcription peut envoyer une notification [ntfy](https://ntfy.sh) à chaque transmission de plus de 3 s dont le texte a été reconnu (titre : heure et durée, message : transcription).
+
+- Écris l'URL de ton sujet ntfy dans un fichier `ntfy_url` à la racine (ex. `https://ntfy.sh/mon-sujet-secret`), puis abonne-toi à ce sujet dans l'appli ntfy.
+- Facultatif : l'adresse de ta page dans un fichier `web_url`, ouverte en touchant l'alerte.
+- `LFOS_NTFY_MIN_S` : durée minimale (défaut 3 s) ; `LFOS_NTFY_COOLDOWN` : délai entre deux alertes (défaut 1800 s).
+
+Ces deux fichiers sont ignorés par Git : choisis un nom de sujet difficile à deviner, car toute personne qui le connaît peut lire les alertes.
+
 ## Remarque
 
 Les communications aéronautiques ne doivent pas être rediffusées publiquement. Ce dépôt ne contient aucun enregistrement ; garde la page web et le flux Icecast sur ton réseau local.
