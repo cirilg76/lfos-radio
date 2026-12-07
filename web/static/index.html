@@ -366,7 +366,7 @@ function localGet(k) { try { return localStorage.getItem(k); } catch { return nu
 function localSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
 loadMe().then(loadDays);
-// rafraîchit la liste toutes les 30 s (sans couper la lecture)
+// rafraîchit la liste toutes les 10 s (sans couper la lecture)
 setInterval(async () => {
   const before = JSON.stringify(days);
   await loadMe();
@@ -380,7 +380,7 @@ setInterval(async () => {
     const fresh = await (await fetch("/api/day/" + currentDay)).json();
     if (JSON.stringify(fresh) !== JSON.stringify(items)) { items = fresh; render(); }
   }
-}, 30000);
+}, 10000);
 </script>
 </body>
 </html>

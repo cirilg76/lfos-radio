@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import secrets
 import sys
@@ -200,6 +201,84 @@ def receiver_status():
     return data
 
 
+class LiveHub:
+    """Une seule connexion à Icecast, ouverte en permanence et partagée par tous les auditeurs.
+
+    Au branchement, Icecast envoie d'un coup sa réserve (« burst », ~64 Ko, soit
+    près d'une minute d'audio à ce débit) : le navigateur la joue et reste ensuite
+    une minute en retard. Ici on jette cette réserve, et chaque auditeur reçoit le
+    flux en temps réel, en commençant par le dernier paquet reçu (≈ 1 s).
+    """
+
+    def __init__(self):
+        self.subs, self.last, self.lock = set(), b"", threading.Lock()
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=64)
+        with self.lock:
+            if self.last:
+                q.put(mp3_sync(self.last))
+            self.subs.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            self.subs.discard(q)
+
+    def broadcast(self, chunk):
+        with self.lock:
+            self.last = chunk
+            for q in list(self.subs):
+                try:
+                    q.put_nowait(chunk)
+                except queue.Full:          # auditeur trop lent : on le lâche
+                    self.subs.discard(q)
+
+    def run(self):
+        while True:
+            try:
+                with urlopen(ICECAST + "/lfos", timeout=15) as up:
+                    t0 = t_last = time.time()
+                    got, live = 0, False
+                    while True:
+                        chunk = up.read1(16384)
+                        if not chunk:
+                            break
+                        now = time.time()
+                        # la réserve arrive d'un bloc ; le 1er paquet après une pause est du temps réel
+                        if not live and ((got >= 8192 and now - t_last > 0.4) or now - t0 > 15):
+                            live = True
+                        got += len(chunk)
+                        t_last = now
+                        if live:
+                            self.broadcast(chunk)
+            except Exception:
+                pass
+            with self.lock:                     # coupure : prévenir les auditeurs, puis on se rebranche
+                self.last = b""
+                for q in list(self.subs):
+                    try:
+                        q.put_nowait(None)
+                    except queue.Full:
+                        pass
+                self.subs.clear()
+            time.sleep(3)
+
+
+def mp3_sync(b: bytes) -> bytes:
+    """Coupe le début du paquet jusqu'à un en-tête de trame MP3."""
+    for i in range(len(b) - 1):
+        if b[i] == 0xFF and (b[i + 1] & 0xE0) == 0xE0:
+            return b[i:]
+    return b""
+
+
+LIVE = LiveHub()
+
+
 def list_days(admin=True):
     days = {}
     for f in REC_DIR.glob("*/*/*/*.mp3"):
@@ -329,22 +408,31 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def relay_live(self):
-        """Relaie le flux Icecast sur le port de la page (un seul port à ouvrir)."""
+        """Relaie le direct sur le port de la page (un seul port à ouvrir), sans retard."""
+        q = LIVE.subscribe()
         try:
-            upstream = urlopen(ICECAST + "/lfos", timeout=10)
-        except Exception:
+            first = q.get(timeout=12)
+        except queue.Empty:
+            LIVE.unsubscribe(q)
             return self.send_error(503, "Flux direct indisponible")
-        with upstream:
-            self.send_response(200)
-            self.send_header("Content-Type", "audio/mpeg")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            try:
-                while chunk := upstream.read(2048):
+        if first is None:
+            LIVE.unsubscribe(q)
+            return self.send_error(503, "Flux direct indisponible")
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            chunk = first
+            while chunk is not None:
+                if chunk:
                     self.wfile.write(chunk)
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-                pass  # l'auditeur a fermé la page ou coupé le direct
+                chunk = q.get(timeout=30)
+        except (queue.Empty, BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass  # l'auditeur a fermé la page, ou plus rien ne vient d'Icecast
+        finally:
+            LIVE.unsubscribe(q)
 
     def send_file(self, target: Path):
         size = target.stat().st_size
@@ -383,5 +471,6 @@ if __name__ == "__main__":
     load_cache()
     ensure_password()
     load_sessions()
+    LIVE.start()
     print(f"{datetime.now():%F %T} LFOS web : http://0.0.0.0:{PORT}  (enregistrements : {REC_DIR})")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
