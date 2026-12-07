@@ -3,10 +3,21 @@
 
 Les fichiers sont produits par rtl_airband dans
   recordings/AAAA/MM/JJ/LFOS_AAAAMMJJ_HHMMSS.mp3
+
+Deux modes :
+  - visiteur (sans connexion) : direct + transmissions de la journée en cours ;
+  - admin (mot de passe) : tout l'historique.
+Mot de passe admin : `python3 server.py --passwd` pour le choisir. S'il n'existe pas
+au démarrage, un mot de passe aléatoire est créé dans mot-de-passe-admin.txt.
 """
+import getpass
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
+import sys
 import subprocess
 import threading
 import time
@@ -24,6 +35,65 @@ NAME_RE = re.compile(r"_(\d{8})_(\d{6})\.mp3$")
 
 _lock = threading.Lock()
 _cache = {}
+
+# ------------------------------------------------------------------ mode admin
+AUTH_FILE = BASE.parent / "admin.json"          # hachage du mot de passe (non versionné)
+SESS_FILE = BASE.parent / "sessions.json"       # sessions ouvertes (non versionné)
+INIT_PW_FILE = BASE.parent / "mot-de-passe-admin.txt"
+COOKIE = "lfos_admin"
+SESSION_DAYS = 30
+_sessions = {}                 # jeton -> expiration (epoch)
+_fails = {}                    # ip -> [nombre d'échecs, début]
+MAX_FAILS, BLOCK_S = 5, 600    # 5 essais ratés -> 10 min de blocage pour cette IP
+
+
+def _hash(pw: str, salt: bytes) -> str:
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 200_000).hex()
+
+
+def set_password(pw: str):
+    salt = secrets.token_bytes(16)
+    AUTH_FILE.write_text(json.dumps({"salt": salt.hex(), "hash": _hash(pw, salt)}))
+    os.chmod(AUTH_FILE, 0o600)
+    _sessions.clear()          # changer le mot de passe déconnecte tout le monde
+    save_sessions()
+
+
+def check_password(pw: str) -> bool:
+    try:
+        a = json.loads(AUTH_FILE.read_text())
+        return hmac.compare_digest(_hash(pw, bytes.fromhex(a["salt"])), a["hash"])
+    except Exception:
+        return False
+
+
+def ensure_password():
+    if AUTH_FILE.exists():
+        return
+    pw = secrets.token_urlsafe(9)
+    set_password(pw)
+    INIT_PW_FILE.write_text(pw + "\n")
+    os.chmod(INIT_PW_FILE, 0o600)
+    print(f"mot de passe admin initial écrit dans {INIT_PW_FILE}", flush=True)
+
+
+def load_sessions():
+    global _sessions
+    try:
+        _sessions = {k: v for k, v in json.loads(SESS_FILE.read_text()).items() if v > time.time()}
+    except Exception:
+        _sessions = {}
+
+
+def save_sessions():
+    tmp = SESS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(_sessions))
+    os.chmod(tmp, 0o600)
+    tmp.replace(SESS_FILE)
+
+
+def today_key() -> str:
+    return datetime.now().strftime("%Y%m%d")
 
 
 def load_cache():
@@ -130,11 +200,11 @@ def receiver_status():
     return data
 
 
-def list_days():
+def list_days(admin=True):
     days = {}
     for f in REC_DIR.glob("*/*/*/*.mp3"):
         m = NAME_RE.search(f.name)
-        if m:
+        if m and (admin or m.group(1) == today_key()):
             d = m.group(1)
             days[d] = days.get(d, 0) + 1
     return [{"day": f"{d[:4]}-{d[4:6]}-{d[6:]}", "count": n}
@@ -170,29 +240,91 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def send_json(self, data):
+    # ---------------------------------------------------------------- session
+    def token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == COOKIE:
+                return v
+        return ""
+
+    def is_admin(self) -> bool:
+        t = self.token()
+        with _lock:
+            return bool(t) and _sessions.get(t, 0) > time.time()
+
+    def read_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 4096:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return {}
+
+    def send_json(self, data, code=200, cookie=None):
         body = json.dumps(data).encode()
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):
+        path = urlparse(self.path).path
+        ip = self.client_address[0]
+        if path == "/api/login":
+            now = time.time()
+            with _lock:
+                n, t0 = _fails.get(ip, [0, now])
+                if n >= MAX_FAILS and now - t0 < BLOCK_S:
+                    return self.send_json({"error": f"Trop d'essais, réessaie dans {int((BLOCK_S - (now - t0)) / 60) + 1} min"}, 429)
+            if not check_password(str(self.read_json().get("password", ""))):
+                time.sleep(1)
+                with _lock:
+                    n, t0 = _fails.get(ip, [0, now])
+                    _fails[ip] = [n + 1, t0] if now - t0 < BLOCK_S else [1, now]
+                return self.send_json({"error": "Mot de passe incorrect"}, 403)
+            tok = secrets.token_urlsafe(32)
+            with _lock:
+                _fails.pop(ip, None)
+                _sessions[tok] = now + SESSION_DAYS * 86400
+                save_sessions()
+            return self.send_json({"admin": True}, cookie=f"{COOKIE}={tok}; Max-Age={SESSION_DAYS * 86400}; Path=/; HttpOnly; SameSite=Strict")
+        if path == "/api/logout":
+            with _lock:
+                if _sessions.pop(self.token(), None):
+                    save_sessions()
+            return self.send_json({"admin": False}, cookie=f"{COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")
+        return self.send_error(404)
+
     def do_GET(self):
         path = unquote(urlparse(self.path).path)
+        admin = self.is_admin()
+        if path == "/api/me":
+            t = today_key()
+            return self.send_json({"admin": admin, "today": f"{t[:4]}-{t[4:6]}-{t[6:]}"})
         if path == "/api/days":
-            return self.send_json(list_days())
+            return self.send_json(list_days(admin))
         if path == "/api/status":
             return self.send_json(receiver_status())
         if path == "/live":
             return self.relay_live()
         if path.startswith("/api/day/"):
-            return self.send_json(list_day(path[len("/api/day/"):]))
+            day = path[len("/api/day/"):]
+            if not admin and day.replace("-", "") != today_key():
+                return self.send_json({"error": "admin"}, 403)
+            return self.send_json(list_day(day))
         if path.startswith("/rec/"):
             target = (REC_DIR / path[len("/rec/"):]).resolve()
             if REC_DIR not in target.parents or target.suffix != ".mp3" or not target.is_file():
                 return self.send_error(404)
+            m = NAME_RE.search(target.name)
+            if not admin and (not m or m.group(1) != today_key()):
+                return self.send_error(403)
             return self.send_file(target)
         return super().do_GET()
 
@@ -240,7 +372,16 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if "--passwd" in sys.argv:
+        pw = getpass.getpass("Nouveau mot de passe admin : ")
+        if len(pw) < 6 or pw != getpass.getpass("Encore une fois : "):
+            sys.exit("Mots de passe différents ou trop courts (6 caractères minimum).")
+        set_password(pw)
+        INIT_PW_FILE.unlink(missing_ok=True)
+        sys.exit("Mot de passe admin changé. Redémarre la page : systemctl restart lfos-web")
     REC_DIR.mkdir(parents=True, exist_ok=True)
     load_cache()
+    ensure_password()
+    load_sessions()
     print(f"{datetime.now():%F %T} LFOS web : http://0.0.0.0:{PORT}  (enregistrements : {REC_DIR})")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

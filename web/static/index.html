@@ -38,6 +38,21 @@
   #rxStatus .ok { background: #2da44e; } #rxStatus .warn { background: #d4a72c; } #rxStatus .bad { background: var(--live); }
   #rxStatus .tx-on { background: var(--live); animation: pulse .8s infinite; }
 
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  #adminBtn { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 999px;
+              padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+  #adminBtn.on { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .visitor { color: var(--muted); font-size: 13px; padding: 8px 10px; }
+  .visitor a { color: var(--accent); cursor: pointer; }
+  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); padding: 18px; width: min(340px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgba(0,0,0,.4); }
+  dialog h3 { margin: 0 0 10px; font-size: 17px; }
+  dialog input { width: 100%; padding: 9px 10px; font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  dialog .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  dialog button { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px; padding: 7px 14px; font: inherit; cursor: pointer; }
+  dialog button.main { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #loginErr { color: var(--live); font-size: 13px; min-height: 18px; margin-top: 6px; }
+
   main { display: grid; grid-template-columns: 230px 1fr; gap: 16px; padding: 16px; }
   .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
   #days { padding: 6px; max-height: calc(100vh - 150px); overflow: auto; position: sticky; top: 16px; }
@@ -98,7 +113,8 @@
 <body>
 <header>
   <div class="wrap">
-    <h1>LFOS — 119.508 MHz <small>fréquence de l'aérodrome</small></h1>
+    <div class="top"><h1>LFOS — 119.508 MHz <small>fréquence de l'aérodrome</small></h1>
+      <button id="adminBtn" title="Mode admin : tout l'historique">🔒 Admin</button></div>
     <div class="live">
       <button id="liveBtn"><span class="dot"></span>Écouter en direct</button>
       <span id="liveStatus"></span>
@@ -116,6 +132,15 @@
   <section id="content" class="panel"><div class="empty-msg">Chargement…</div></section>
 </main>
 
+<dialog id="loginDlg">
+  <form method="dialog" id="loginForm">
+    <h3>🔒 Mode admin</h3>
+    <input type="password" id="loginPw" placeholder="Mot de passe" autocomplete="current-password" required>
+    <div id="loginErr"></div>
+    <div class="btns"><button type="button" id="loginCancel">Annuler</button><button class="main" id="loginOk">Se connecter</button></div>
+  </form>
+</dialog>
+
 <div id="player">
   <div class="wrap">
     <span class="what" id="nowPlaying"></span>
@@ -127,6 +152,7 @@
 const $ = s => document.querySelector(s);
 const liveUrl = "/live";
 let status = null;
+let me = { admin: false, today: null };
 let days = [], currentDay = null, items = [], hourFilter = null, playingIdx = -1;
 
 function fmtDur(s) {
@@ -146,12 +172,26 @@ function dayLabel(d, long = true) {
   return base;
 }
 
+async function loadMe() {
+  try { me = await (await fetch("/api/me", { cache: "no-store" })).json(); } catch {}
+  const b = $("#adminBtn");
+  b.classList.toggle("on", me.admin);
+  b.textContent = me.admin ? "🔓 Admin · se déconnecter" : "🔒 Admin";
+  b.title = me.admin ? "Tu vois tout l'historique. Cliquer pour revenir en mode visiteur." : "Mode admin : tout l'historique";
+}
+const visitorNote = () => me.admin ? "" : '<div class="visitor">Mode visiteur : seule la journée en cours est visible. <a id="loginLink">Se connecter</a> pour l\'historique.</div>';
+
 async function loadDays() {
-  days = await (await fetch("/api/days")).json();
+  days = await (await fetch("/api/days", { cache: "no-store" })).json();
   const nav = $("#days"), sel = $("#daySelect");
-  nav.innerHTML = ""; sel.innerHTML = "";
+  nav.innerHTML = visitorNote(); sel.innerHTML = "";
+  const ll = $("#loginLink"); if (ll) ll.onclick = openLogin;
   if (!days.length) {
-    $("#content").innerHTML = '<div class="empty-msg">Aucun enregistrement pour l\'instant.<br>Les conversations apparaîtront ici dès qu\'elles seront captées.</div>';
+    items = []; currentDay = null;
+    $("#content").innerHTML = me.admin
+      ? '<div class="empty-msg">Aucun enregistrement pour l\'instant.<br>Les conversations apparaîtront ici dès qu\'elles seront captées.</div>'
+      : '<div class="empty-msg">Aucune transmission aujourd\'hui pour l\'instant.<br>Elles apparaîtront ici dès qu\'elles seront captées.</div>' + visitorNote();
+    const l2 = document.querySelector("#content #loginLink"); if (l2) l2.onclick = openLogin;
     return;
   }
   for (const d of days) {
@@ -173,7 +213,9 @@ async function selectDay(day, keepFilter = false) {
   history.replaceState(null, "", "#" + day);
   document.querySelectorAll("#days button").forEach(b => b.classList.toggle("sel", b.dataset.day === day));
   $("#daySelect").value = day;
-  items = await (await fetch("/api/day/" + day)).json();
+  const r = await fetch("/api/day/" + day, { cache: "no-store" });
+  if (!r.ok) { currentDay = null; return loadDays(); }   // jour passé en mode visiteur (minuit, déconnexion)
+  items = await r.json();
   render();
 }
 
@@ -298,15 +340,37 @@ async function loadStatus() {
 loadStatus();
 setInterval(loadStatus, 5000);
 
+// ---- mode admin ----
+function openLogin() { $("#loginErr").textContent = ""; $("#loginPw").value = ""; $("#loginDlg").showModal(); $("#loginPw").focus(); }
+$("#loginCancel").onclick = () => $("#loginDlg").close();
+$("#loginForm").onsubmit = async e => {
+  e.preventDefault();
+  $("#loginOk").disabled = true;
+  try {
+    const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+                                          body: JSON.stringify({ password: $("#loginPw").value }) });
+    if (!r.ok) { $("#loginErr").textContent = (await r.json().catch(() => ({}))).error || "Erreur"; return; }
+    $("#loginDlg").close();
+    await loadMe(); await loadDays();
+  } finally { $("#loginOk").disabled = false; }
+};
+$("#adminBtn").onclick = async () => {
+  if (!me.admin) return openLogin();
+  await fetch("/api/logout", { method: "POST" });
+  $("#audio").pause(); playingIdx = -1;
+  await loadMe(); await loadDays();
+};
+
 function esc(s) { return s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 function localGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
-loadDays();
+loadMe().then(loadDays);
 // rafraîchit la liste toutes les 30 s (sans couper la lecture)
 setInterval(async () => {
   const before = JSON.stringify(days);
-  const fresh = await (await fetch("/api/days")).json();
+  await loadMe();
+  const fresh = await (await fetch("/api/days", { cache: "no-store" })).json();
   if (JSON.stringify(fresh) !== before) {
     const keep = items.length;
     await loadDays();
