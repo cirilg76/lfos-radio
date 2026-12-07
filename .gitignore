@@ -9,3 +9,6 @@ stats.txt
 rtl_airband.conf
 __pycache__/
 *.pyc
+
+# sujet ntfy des alertes téléphone (privé)
+ntfy_url

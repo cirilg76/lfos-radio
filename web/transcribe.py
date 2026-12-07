@@ -4,6 +4,12 @@
 Pour chaque recordings/.../LFOS_AAAAMMJJ_HHMMSS.mp3 sans transcription, écrit
 à côté un fichier LFOS_AAAAMMJJ_HHMMSS.json : {"text": "...", "model": "..."}.
 Les plus récents sont traités en premier, pour suivre le trafic en direct.
+
+Notification téléphone (ntfy) : chaque transmission de plus de LFOS_NTFY_MIN_S
+secondes (défaut 3) avec du texte reconnu envoie une alerte, au plus une toutes
+les LFOS_NTFY_COOLDOWN secondes (défaut 300). URL du sujet ntfy dans la variable
+LFOS_NTFY_URL ou dans le fichier ntfy_url à la racine du dépôt (non versionné),
+ex. https://ntfy.sh/mon-sujet. Sans URL, pas de notification.
 """
 import json
 import os
@@ -11,7 +17,9 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime
+from urllib.parse import urlsplit
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +33,11 @@ PROMPT = "Saint-Valery Vittefleur."
 NAME_RE = re.compile(r"^LFOS_\d{8}_\d{6}\.mp3$")
 MIN_AGE = 5          # s : on attend que rtl_airband ait fini d'écrire le fichier
 MIN_DURATION = 0.6   # s : en dessous, c'est un parasite, pas une phrase
+
+NTFY_MIN_S = float(os.environ.get("LFOS_NTFY_MIN_S", "3"))
+NTFY_COOLDOWN = float(os.environ.get("LFOS_NTFY_COOLDOWN", "300"))
+NTFY_MAX_AGE = 15 * 60   # s : pas d'alerte pour les vieux fichiers rattrapés après un redémarrage
+WEB_URL = os.environ.get("LFOS_WEB_URL", "http://192.168.1.50:8080")
 
 # Phrases que Whisper « invente » sur du bruit ou du silence
 HALLUCINATIONS = re.compile(
@@ -73,6 +86,31 @@ def write_result(mp3: Path, text: str):
     tmp.replace(side)
 
 
+def ntfy_url():
+    url = os.environ.get("LFOS_NTFY_URL", "")
+    f = BASE.parent / "ntfy_url"
+    if not url and f.exists():
+        url = f.read_text().strip()
+    return url
+
+
+def notify(mp3: Path, duration: float, text: str):
+    url = ntfy_url()
+    if not url:
+        return
+    t = datetime.strptime(mp3.stem[5:], "%Y%m%d_%H%M%S")
+    try:
+        u = urlsplit(url)
+        payload = {"topic": u.path.strip("/"), "title": f"📻 LFOS 119.510 — {t:%H:%M} ({duration:.0f} s)",
+                   "message": text, "tags": ["radio", "airplane"], "click": WEB_URL}
+        req = urllib.request.Request(f"{u.scheme}://{u.netloc}", json.dumps(payload).encode(),
+                                     {"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10).close()
+        log(f"notification envoyée ({duration:.1f} s)")
+    except Exception as e:
+        log(f"ntfy : {e}")
+
+
 def main():
     try:
         os.nice(10)  # laisse la priorité à la réception radio
@@ -80,7 +118,8 @@ def main():
         pass
     log(f"chargement du modèle Whisper « {MODEL} »…")
     model = WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=THREADS)
-    log(f"prêt — surveillance de {REC_DIR}")
+    log(f"prêt — surveillance de {REC_DIR}" + (" — alertes ntfy actives" if ntfy_url() else ""))
+    last_notif = 0.0
     while True:
         todo = pending()
         if not todo:
@@ -88,8 +127,10 @@ def main():
             continue
         mp3 = todo[0]
         t0 = time.time()
+        duration = 0.0
         try:
             audio = load_audio(mp3)
+            duration = len(audio) / 16000
             if len(audio) < MIN_DURATION * 16000:
                 text = ""
             else:
@@ -102,6 +143,10 @@ def main():
             text = ""
         if mp3.exists():
             write_result(mp3, text)
+        if (text and duration > NTFY_MIN_S and time.time() - last_notif >= NTFY_COOLDOWN
+                and time.time() - mp3.stat().st_mtime < NTFY_MAX_AGE if mp3.exists() else False):
+            last_notif = time.time()
+            notify(mp3, duration, text)
         log(f"{mp3.name} ({time.time() - t0:.0f} s, reste {len(todo) - 1}) : {text or '—'}")
 
 
