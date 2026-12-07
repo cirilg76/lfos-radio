@@ -12,3 +12,4 @@ __pycache__/
 
 # sujet ntfy des alertes téléphone (privé)
 ntfy_url
+web_url

@@ -7,9 +7,10 @@ Les plus récents sont traités en premier, pour suivre le trafic en direct.
 
 Notification téléphone (ntfy) : chaque transmission de plus de LFOS_NTFY_MIN_S
 secondes (défaut 3) avec du texte reconnu envoie une alerte, au plus une toutes
-les LFOS_NTFY_COOLDOWN secondes (défaut 300). URL du sujet ntfy dans la variable
+les LFOS_NTFY_COOLDOWN secondes (défaut 1800 = 30 min). URL du sujet ntfy dans la variable
 LFOS_NTFY_URL ou dans le fichier ntfy_url à la racine du dépôt (non versionné),
 ex. https://ntfy.sh/mon-sujet. Sans URL, pas de notification.
+Lien ouvert en touchant l'alerte : LFOS_WEB_URL ou fichier web_url (non versionné).
 """
 import json
 import os
@@ -35,9 +36,8 @@ MIN_AGE = 5          # s : on attend que rtl_airband ait fini d'écrire le fichi
 MIN_DURATION = 0.6   # s : en dessous, c'est un parasite, pas une phrase
 
 NTFY_MIN_S = float(os.environ.get("LFOS_NTFY_MIN_S", "3"))
-NTFY_COOLDOWN = float(os.environ.get("LFOS_NTFY_COOLDOWN", "300"))
+NTFY_COOLDOWN = float(os.environ.get("LFOS_NTFY_COOLDOWN", "1800"))
 NTFY_MAX_AGE = 15 * 60   # s : pas d'alerte pour les vieux fichiers rattrapés après un redémarrage
-WEB_URL = os.environ.get("LFOS_WEB_URL", "http://192.168.1.50:8080")
 
 # Phrases que Whisper « invente » sur du bruit ou du silence
 HALLUCINATIONS = re.compile(
@@ -94,6 +94,11 @@ def ntfy_url():
     return url
 
 
+def web_url():
+    f = BASE.parent / "web_url"
+    return os.environ.get("LFOS_WEB_URL") or (f.read_text().strip() if f.exists() else "")
+
+
 def notify(mp3: Path, duration: float, text: str):
     url = ntfy_url()
     if not url:
@@ -102,7 +107,10 @@ def notify(mp3: Path, duration: float, text: str):
     try:
         u = urlsplit(url)
         payload = {"topic": u.path.strip("/"), "title": f"📻 LFOS 119.510 — {t:%H:%M} ({duration:.0f} s)",
-                   "message": text, "tags": ["radio", "airplane"], "click": WEB_URL}
+                   "message": text, "tags": ["radio", "airplane"]}
+        if web_url():
+            payload["click"] = web_url()
+            payload["actions"] = [{"action": "view", "label": "Écouter", "url": web_url()}]
         req = urllib.request.Request(f"{u.scheme}://{u.netloc}", json.dumps(payload).encode(),
                                      {"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=10).close()
